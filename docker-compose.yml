@@ -1,0 +1,140 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: uda_postgres
+    environment:
+      POSTGRES_DB: uda_db
+      POSTGRES_USER: uda_user
+      POSTGRES_PASSWORD: uda_password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - uda_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uda_user -d uda_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache (optional but recommended)
+  redis:
+    image: redis:7-alpine
+    container_name: uda_redis
+    command: redis-server --appendonly yes --requirepass uda_redis_password
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - uda_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # UDA Backend API
+  uda_backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: uda_backend
+    environment:
+      - ENV=production
+      - DATABASE_URL=postgresql+asyncpg://uda_user:uda_password@postgres:5432/uda_db
+      - REDIS_URL=redis://:uda_redis_password@redis:6379/0
+      - APP_KEY_PEPPER=your_secure_pepper_key_here_change_in_production
+      - SMTP_HOST=smtp.gmail.com
+      - SMTP_PORT=587
+      - SMTP_USER=your_email@gmail.com
+      - SMTP_PASS=your_app_password
+      - FROM_EMAIL=alerts@yourcompany.com
+      - SMTP_USE_TLS=true
+      - WEBHOOK_TIMEOUT=10.0
+      - SUPPRESSION_WINDOW=300
+      - MAX_PER_WINDOW=5
+      - TWILIO_SID=your_twilio_sid
+      - TWILIO_TOKEN=your_twilio_token
+      - TWILIO_FROM=+1234567890
+      - FUSION_WINDOW_SECONDS=30
+      - MIN_SENSORS_FOR_FUSION=2
+      - THREAT_SCORE_THRESHOLD=0.6
+      - MAX_INFERENCE_LATENCY_MS=100
+    ports:
+      - "8000:8000"
+    networks:
+      - uda_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    volumes:
+      - ./logs:/app/logs
+      - ./spectrograms:/app/spectrograms
+
+  # Streamlit Dashboard
+  uda_dashboard:
+    image: python:3.11-slim
+    container_name: uda_dashboard
+    working_dir: /app
+    command: >
+      sh -c "
+        pip install streamlit plotly folium streamlit-folium pandas httpx nest-asyncio &&
+        streamlit run dashboard.py --server.port 8501 --server.address 0.0.0.0
+      "
+    environment:
+      - API_BASE_URL=http://uda_backend:8000
+    volumes:
+      - ./streamlit:/app
+    ports:
+      - "8501:8501"
+    networks:
+      - uda_network
+    depends_on:
+      - uda_backend
+    restart: unless-stopped
+
+  # Nginx Reverse Proxy (disabled for initial setup)
+  # nginx:
+  #   image: nginx:alpine
+  #   container_name: uda_nginx
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+  #     - ./nginx/ssl:/etc/nginx/ssl:ro
+  #   networks:
+  #     - uda_network
+  #   depends_on:
+  #     - uda_backend
+  #     - uda_dashboard
+  #   restart: unless-stopped
+
+networks:
+  uda_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
